@@ -17,21 +17,64 @@ create table if not exists public.products (
 );
 
 -- ORDERS -----------------------------------------------------------------
+-- Two independent state columns, deliberately not merged:
+--   status         = fulfilment ('pending' -> 'confirmed'). Nothing moves it yet.
+--   payment_status = money. 'unpaid' is the terminal, correct state for a
+--                    pay-on-delivery order; only a card order ever reaches
+--                    'paid'. Written by the service role only (see grants).
 create table if not exists public.orders (
-  id            uuid primary key default gen_random_uuid(),
-  user_id       uuid not null references auth.users(id) on delete cascade,
-  status        text not null default 'pending' check (status in ('pending','confirmed')),
-  total         integer not null check (total >= 0),
-  full_name     text not null,
-  phone         text not null,
-  address       text not null,
-  city          text not null,
-  state         text not null,
-  notes         text not null default '',
-  email_sent_at timestamptz,
-  created_at    timestamptz not null default now()
+  id             uuid primary key default gen_random_uuid(),
+  user_id        uuid not null references auth.users(id) on delete cascade,
+  status         text not null default 'pending' check (status in ('pending','confirmed')),
+  total          integer not null check (total >= 0),
+  full_name      text not null,
+  phone          text not null,
+  address        text not null,
+  city           text not null,
+  state          text not null,
+  notes          text not null default '',
+  email_sent_at  timestamptz,
+  payment_method text not null default 'on_delivery',
+  payment_status text not null default 'unpaid',
+  -- The provider's transaction reference, which we generate. Null for a
+  -- pay-on-delivery order, which is why the unique index below is partial.
+  payment_reference text,
+  paid_at        timestamptz,
+  amount_paid    integer,            -- naira, same unit as total
+  created_at     timestamptz not null default now()
 );
+
+-- The create table above is a no-op on an existing project, so the payment
+-- columns are added separately and the check constraints are dropped before
+-- being created. That keeps this whole file re-runnable against the live
+-- database rather than only describing a fresh one.
+alter table public.orders add column if not exists payment_method    text not null default 'on_delivery';
+alter table public.orders add column if not exists payment_status    text not null default 'unpaid';
+alter table public.orders add column if not exists payment_reference text;
+alter table public.orders add column if not exists paid_at           timestamptz;
+alter table public.orders add column if not exists amount_paid       integer;
+
+-- One order per reference, enforced. Partial so the many pay-on-delivery
+-- orders with a null reference do not collide with each other.
+create unique index if not exists orders_payment_reference_idx
+  on public.orders(payment_reference)
+  where payment_reference is not null;
+
+alter table public.orders drop constraint if exists orders_payment_method_check;
+alter table public.orders add  constraint orders_payment_method_check
+  check (payment_method in ('on_delivery','paystack'));
+
+alter table public.orders drop constraint if exists orders_payment_status_check;
+alter table public.orders add  constraint orders_payment_status_check
+  check (payment_status in ('unpaid','pending','paid','failed'));
+
+alter table public.orders drop constraint if exists orders_amount_paid_check;
+alter table public.orders add  constraint orders_amount_paid_check
+  check (amount_paid is null or amount_paid >= 0);
+
 create index if not exists orders_user_idx on public.orders(user_id, created_at desc);
+-- Lets the admin view separate real orders from abandoned card attempts.
+create index if not exists orders_payment_idx on public.orders(payment_status, created_at desc);
 
 -- ORDER ITEMS ------------------------------------------------------------
 create table if not exists public.order_items (
@@ -74,16 +117,26 @@ drop policy if exists "users read own orders" on public.orders;
 create policy "users read own orders"
   on public.orders for select using (auth.uid() = user_id);
 
+-- There is deliberately NO insert policy on orders or order_items, and the
+-- insert privilege is revoked below. An "insert your own rows" policy can only
+-- check ownership, never the money: it would let a signed-in customer insert
+-- an order with any total they liked, or order_items with any unit_price,
+-- straight from the browser with the anon key. create_order is now the only
+-- way in, and it recomputes the total from the products table.
 drop policy if exists "users insert own orders" on public.orders;
-create policy "users insert own orders"
-  on public.orders for insert with check (auth.uid() = user_id);
 
 -- Only email_sent_at may be updated by a user (see column grants below)
 drop policy if exists "users update own orders" on public.orders;
 create policy "users update own orders"
   on public.orders for update using (auth.uid() = user_id) with check (auth.uid() = user_id);
 
-revoke update on public.orders from authenticated;
+-- Supabase grants anon and authenticated full table privileges by default and
+-- leaves RLS as the only gate, so these privileges have to be taken away
+-- explicitly. Revoke first, then hand back the single column the app writes:
+-- /api/orders stamps email_sent_at with the customer's own client. Payment
+-- columns are never granted to anybody — only the service role writes those.
+revoke insert, update, delete on public.orders      from anon, authenticated;
+revoke insert, update, delete on public.order_items from anon, authenticated;
 grant  update (email_sent_at) on public.orders to authenticated;
 
 drop policy if exists "users read own order items" on public.order_items;
@@ -91,10 +144,9 @@ create policy "users read own order items"
   on public.order_items for select
   using (exists (select 1 from public.orders o where o.id = order_id and o.user_id = auth.uid()));
 
+-- Dropped for the same reason as the orders insert policy: it could only check
+-- which order a row belonged to, not that unit_price matched the catalogue.
 drop policy if exists "users insert own order items" on public.order_items;
-create policy "users insert own order items"
-  on public.order_items for insert
-  with check (exists (select 1 from public.orders o where o.id = order_id and o.user_id = auth.uid()));
 
 -- Cart rows are private to their owner.
 drop policy if exists "users read own cart" on public.cart_items;
@@ -115,7 +167,21 @@ create policy "users delete own cart"
 
 -- ATOMIC ORDER CREATION --------------------------------------------------
 -- Prices come from the products table, never from the client.
--- SECURITY INVOKER: runs as the logged-in user, so RLS still applies.
+--
+-- SECURITY DEFINER, not INVOKER: the insert privilege on orders and
+-- order_items is revoked above, so the caller has no way to write those tables
+-- and this function needs its owner's rights to do it for them. That makes
+-- this the single, enforced path into an order.
+--
+-- Two things hold it safe, and both must stay:
+--   1. The auth.uid() is null guard. Running as the owner means RLS no longer
+--      backstops anything in here, so this check is the only thing standing
+--      between a caller and somebody else's user_id.
+--   2. user_id is set from auth.uid() and is not a parameter, so a caller
+--      cannot name the account an order lands in.
+-- search_path is pinned so a caller cannot shadow a table or function name
+-- with something in their own schema. auth.uid() is schema-qualified already,
+-- which is why pinning the path does not break it.
 create or replace function public.create_order(
   p_full_name text,
   p_phone     text,
@@ -126,7 +192,8 @@ create or replace function public.create_order(
   p_items     jsonb   -- [{ "product_id": uuid, "size": text, "quantity": int }]
 ) returns uuid
 language plpgsql
-security invoker
+security definer
+set search_path = public, pg_temp
 as $$
 declare
   v_order_id uuid;
