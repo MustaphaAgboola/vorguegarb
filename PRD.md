@@ -97,18 +97,40 @@ one row per customer per product/size, carrying `quantity`
 `id (uuid)`, `user_id (→ auth.users)`,
 `status` (`pending` | `confirmed` | `delivered` | `cancelled`),
 `total` (integer), `full_name`, `phone`, `address`, `city`, `state`, `notes`,
-`email_sent_at`, `created_at`
+`email_sent_at`, `payment_method` (`on_delivery` | `paystack`),
+`payment_status` (`unpaid` | `pending` | `paid` | `failed`),
+`payment_reference` (the provider reference, null for pay-on-delivery),
+`paid_at`, `amount_paid` (integer), `created_at`
+
+`status` means fulfilment and `payment_status` means money; they are separate on
+purpose. `unpaid` is the correct terminal state for a pay-on-delivery order, so
+a `delivered` order that is still `unpaid` is a cash sale, not a problem.
 
 **order_items**
 `id`, `order_id (→ orders)`, `product_id (→ products)`, `name` (snapshot),
 `unit_price` (snapshot), `size`, `quantity`
 
+There are no separate payment tables. Payment state lives on `orders`, which
+means a card retry overwrites `payment_reference` and attempt history lives only
+in the Paystack dashboard. That trade is recorded in
+[`docs/payments-plan.md`](docs/payments-plan.md).
+
 **RLS summary**
 - `products`: public read. No insert or update policy at all — product writes
   go through the service role behind the admin check, so no browser client can
   write products whoever is signed in.
-- `orders`, `order_items`, `cart_items`: customers read and insert only their
-  own rows. The admin view of all orders uses the service role behind the same
+- `orders`, `order_items`: customers read only their own rows and **cannot
+  write them at all**. The insert privilege is revoked from `anon` and
+  `authenticated` and there is no insert policy, because such a policy could
+  only check row ownership, never `total` or `unit_price`. `create_order`, a
+  `security definer` function, is the single enforced write path and it
+  recomputes the total from the products table. The one exception is a
+  column-level grant on `orders.email_sent_at`.
+- `cart_items`: customers read, insert, update and delete only their own rows.
+- Payment columns on `orders` are readable by the owning customer but writable
+  only by the service role: they are excluded from the `email_sent_at` column
+  grant, which is the only write a browser client has.
+- The admin view of all orders uses the service role behind the same admin
   check.
 
 ## 6. Non-functional requirements
@@ -152,6 +174,9 @@ one row per customer per product/size, carrying `quantity`
 - [ ] The customer's confirmation email arrives, and the store's "New order"
       email reaches every `ADMIN_EMAILS` address.
 - [ ] A customer cannot read another customer's orders or cart.
+- [ ] A signed-in customer cannot insert or update an order directly with the
+      anon key — `create_order` is the only write path. Verify with
+      `supabase/verify-payments-schema.sql`.
 - [ ] A non-admin account gets a 404 on `/admin` and sees only its own orders.
 - [ ] The site works on a phone-sized screen.
 - [ ] No secrets in the repo; `.env.example` lists every variable.
@@ -160,7 +185,7 @@ one row per customer per product/size, carrying `quantity`
 
 | Risk | Mitigation |
 |---|---|
-| Price tampering from the client | Server recomputes every total from database prices |
+| Price tampering from the client | `create_order` recomputes every total from database prices, and it is now the only way to write an order: the insert privilege is revoked, so a customer cannot bypass it with the anon key |
 | An order saved but no email sent | Email failures are caught and logged, never rolled back; `email_sent_at` shows which confirmations went out |
 | Overselling | `in_stock` is checked at order time; real stock counts are still an open item |
 | Brevo rejects sends from an unverified sender | `BREVO_FROM_EMAIL` must stay a verified Brevo sender on an authenticated domain |
