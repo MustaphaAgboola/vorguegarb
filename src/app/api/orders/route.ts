@@ -1,7 +1,9 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { getAuthed } from "@/lib/supabase/server";
-import { sendOrderConfirmation, sendAdminOrderNotification, type OrderEmailData } from "@/lib/email";
+import { createAdminClient } from "@/lib/supabase/admin";
+import { fulfilOrder } from "@/lib/fulfil";
+import { buildReference, initializeTransaction, paystackEnabled } from "@/lib/paystack";
 
 const bodySchema = z.object({
   fullName: z.string().trim().min(2).max(100),
@@ -10,6 +12,9 @@ const bodySchema = z.object({
   city: z.string().trim().min(2).max(80),
   state: z.string().trim().min(2).max(80),
   notes: z.string().trim().max(500).optional().default(""),
+  // Defaulted, so the Expo app — which does not send the field — keeps
+  // placing pay-on-delivery orders exactly as it does today.
+  paymentMethod: z.enum(["on_delivery", "paystack"]).default("on_delivery"),
   items: z
     .array(
       z.object({
@@ -38,6 +43,23 @@ export async function POST(req: Request) {
   }
   const b = parsed.data;
 
+  // Refuse before creating anything, so a disabled or misconfigured payment
+  // provider cannot leave a half-made order behind.
+  if (b.paymentMethod === "paystack") {
+    if (!paystackEnabled()) {
+      return NextResponse.json(
+        { error: "Card payment isn't available right now. Please choose pay on delivery." },
+        { status: 503 }
+      );
+    }
+    if (!user.email) {
+      return NextResponse.json(
+        { error: "Your account has no email address, which Paystack requires." },
+        { status: 400 }
+      );
+    }
+  }
+
   const { data: orderId, error: rpcError } = await supabase.rpc("create_order", {
     p_full_name: b.fullName,
     p_phone: b.phone,
@@ -52,39 +74,88 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: "Could not place order. Check your cart and try again." }, { status: 400 });
   }
 
-  // Empty the cart on every device
-  await supabase.from("cart_items").delete().eq("user_id", user.id);
+  // CARD: hand back a payment link and stop here. The cart stays full and no
+  // email goes out until the payment is verified — an abandoned or declined
+  // payment must not cost the customer their basket or tell them an unpaid
+  // order is confirmed. Verification and fulfilment come in steps 3 and 4.
+  if (b.paymentMethod === "paystack") {
+    // The payment columns are service-role only: customers hold no update
+    // grant on them, which is what stops a browser marking its own order paid.
+    const admin = createAdminClient();
 
-  // Both emails are best effort and never fail the order. They are sent in
-  // separate try blocks so one provider failure cannot swallow the other, and
-  // email_sent_at tracks the customer's confirmation only.
-  try {
-    const { data } = await supabase
+    const { data: saved, error: readError } = await admin
       .from("orders")
-      .select("id,total,full_name,phone,address,city,state,notes,order_items(name,unit_price,size,quantity)")
+      .select("total")
       .eq("id", orderId)
       .single();
-    const order = data as unknown as OrderEmailData | null;
 
-    if (order) {
-      if (user.email) {
-        try {
-          await sendOrderConfirmation({ to: user.email, order });
-          await supabase.from("orders").update({ email_sent_at: new Date().toISOString() }).eq("id", orderId);
-        } catch (err) {
-          console.error("Confirmation email failed:", err);
-        }
-      }
-
-      try {
-        await sendAdminOrderNotification({ order, customerEmail: user.email ?? null });
-      } catch (err) {
-        console.error("Admin order notification failed:", err);
-      }
+    if (readError || !saved) {
+      console.error("Could not read the saved order before payment:", readError);
+      // The order row does exist at this point — it just could not be read
+      // back. Saying otherwise would be a lie, and a customer told nothing
+      // happened will reorder.
+      return NextResponse.json(
+        {
+          error:
+            "Your order was saved but we could not start the payment. Check My Orders before trying again.",
+          orderId,
+        },
+        { status: 500 }
+      );
     }
-  } catch (err) {
-    console.error("Could not load the order for email:", err);
+
+    const reference = buildReference(orderId);
+    const { error: markError } = await admin
+      .from("orders")
+      .update({
+        payment_method: "paystack",
+        payment_status: "pending",
+        payment_reference: reference,
+      })
+      .eq("id", orderId);
+
+    if (markError) {
+      console.error("Could not mark the order pending payment:", markError);
+      return NextResponse.json(
+        {
+          error:
+            "Your order was saved but we could not start the payment. Check My Orders before trying again.",
+          orderId,
+        },
+        { status: 500 }
+      );
+    }
+
+    const siteUrl = (process.env.NEXT_PUBLIC_SITE_URL ?? "").replace(/\/$/, "");
+
+    try {
+      // The amount comes from the saved order, never from the request body.
+      const { authorizationUrl } = await initializeTransaction({
+        // Non-null is safe: a missing email was rejected with a 400 before
+        // create_order ran. The narrowing just does not survive to here.
+        email: user.email!,
+        amountNaira: saved.total,
+        reference,
+        callbackUrl: `${siteUrl}/orders/${orderId}/success`,
+      });
+
+      return NextResponse.json({ orderId, authorizationUrl }, { status: 201 });
+    } catch (err) {
+      console.error("Paystack initialize failed:", err);
+      // The payment demonstrably never started, so say so rather than leaving
+      // the order looking like a card payment still in flight.
+      await admin.from("orders").update({ payment_status: "failed" }).eq("id", orderId);
+      return NextResponse.json(
+        { error: "Could not reach our payment provider. Please try again." },
+        { status: 502 }
+      );
+    }
   }
+
+  // PAY ON DELIVERY: there is nothing to verify, so provide value immediately.
+  // fulfilOrder empties the cart and sends both emails, and cannot fail the
+  // order — the same guarantees the inline version here used to give.
+  await fulfilOrder(orderId);
 
   return NextResponse.json({ orderId }, { status: 201 });
 }
