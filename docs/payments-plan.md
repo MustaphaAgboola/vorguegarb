@@ -232,8 +232,12 @@ Dropped deliberately, and cheap to add later:
   `payment_reference`. The Paystack dashboard still has every attempt.
 - **A `payment_events` webhook log.** No local audit trail for disputes.
 - **Refunds, partial payments, saved cards, bank transfer and USSD channels.**
-- **The `orders.status` lifecycle** beyond `pending`/`confirmed`. Nothing in the
-  app moves it today and payments do not change that.
+- **Automatic movement of `orders.status`.** The lifecycle itself now exists —
+  `pending`, `confirmed`, `delivered`, `cancelled`, moved by hand from
+  `PATCH /api/admin/orders`. Payment does not drive it: a verified payment sets
+  `payment_status = 'paid'` and `status = 'confirmed'`, and everything past that
+  stays a manual admin decision. A `delivered` order can be `unpaid` — that is a
+  cash sale, and the two columns are separate so it is representable.
 
 ### The one real cost
 

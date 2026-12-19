@@ -18,14 +18,20 @@ create table if not exists public.products (
 
 -- ORDERS -----------------------------------------------------------------
 -- Two independent state columns, deliberately not merged:
---   status         = fulfilment ('pending' -> 'confirmed'). Nothing moves it yet.
+--   status         = fulfilment. pending -> confirmed -> delivered, or
+--                    cancelled. Moved only by /api/admin/orders, through the
+--                    service role behind the ADMIN_EMAILS check.
 --   payment_status = money. 'unpaid' is the terminal, correct state for a
 --                    pay-on-delivery order; only a card order ever reaches
 --                    'paid'. Written by the service role only (see grants).
+-- A delivered order can still be unpaid: that is a pay-on-delivery order the
+-- customer settled in cash, and the two columns are separate precisely so
+-- that is representable.
 create table if not exists public.orders (
   id             uuid primary key default gen_random_uuid(),
   user_id        uuid not null references auth.users(id) on delete cascade,
-  status         text not null default 'pending' check (status in ('pending','confirmed')),
+  status         text not null default 'pending'
+                 check (status in ('pending','confirmed','delivered','cancelled')),
   total          integer not null check (total >= 0),
   full_name      text not null,
   phone          text not null,
@@ -75,6 +81,14 @@ alter table public.orders add  constraint orders_amount_paid_check
 create index if not exists orders_user_idx on public.orders(user_id, created_at desc);
 -- Lets the admin view separate real orders from abandoned card attempts.
 create index if not exists orders_payment_idx on public.orders(payment_status, created_at desc);
+
+-- `create table if not exists` leaves an existing table's check alone, so
+-- widen the status check explicitly for projects created before
+-- 'delivered' and 'cancelled' existed. Only the admin route moves status,
+-- via the service role; customers have no update grant on this column.
+alter table public.orders drop constraint if exists orders_status_check;
+alter table public.orders add constraint orders_status_check
+  check (status in ('pending','confirmed','delivered','cancelled'));
 
 -- ORDER ITEMS ------------------------------------------------------------
 create table if not exists public.order_items (
