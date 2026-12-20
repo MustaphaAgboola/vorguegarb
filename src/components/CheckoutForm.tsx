@@ -10,7 +10,29 @@ import { ProductImage } from "./ProductImage";
 type Props = {
   defaultName: string;
   email: string;
+  /**
+   * Whether the store can currently take card payments. Decided on the server
+   * from PAYSTACK_SECRET_KEY and PAYMENTS_ENABLED, which are both server-only —
+   * the browser gets the answer, never the keys. False hides the choice
+   * entirely rather than offering an option the API would refuse.
+   */
+  cardEnabled: boolean;
 };
+
+type PaymentChoice = "on_delivery" | "paystack";
+
+const PAYMENT_CHOICES: { value: PaymentChoice; label: string; hint: string }[] = [
+  {
+    value: "on_delivery",
+    label: "Pay on delivery",
+    hint: "Settle in cash when your order arrives.",
+  },
+  {
+    value: "paystack",
+    label: "Pay now by card",
+    hint: "Secure checkout with Paystack. Card, transfer or USSD.",
+  },
+];
 
 type Fields = {
   fullName: string;
@@ -41,9 +63,13 @@ function validate(fields: Fields) {
   return errors;
 }
 
-export function CheckoutForm({ defaultName, email }: Props) {
+export function CheckoutForm({ defaultName, email, cardEnabled }: Props) {
   const router = useRouter();
   const { items, subtotal, loading } = useCart();
+
+  // Pay on delivery stays the default: it is what the store has always done,
+  // and it is the option that cannot fail.
+  const [paymentMethod, setPaymentMethod] = useState<PaymentChoice>("on_delivery");
 
   const [fields, setFields] = useState<Fields>({
     fullName: defaultName,
@@ -83,6 +109,7 @@ export function CheckoutForm({ defaultName, email }: Props) {
           city: fields.city.trim(),
           state: fields.state.trim(),
           notes: fields.notes.trim(),
+          paymentMethod: cardEnabled ? paymentMethod : "on_delivery",
           items: items.map((i) => ({
             productId: i.product_id,
             size: i.size || null,
@@ -99,12 +126,21 @@ export function CheckoutForm({ defaultName, email }: Props) {
 
       const data = (await res.json().catch(() => ({}))) as {
         orderId?: string;
+        authorizationUrl?: string;
         error?: string;
       };
 
       if (!res.ok || !data.orderId) {
         setFormError(data.error ?? "Could not place your order. Please try again.");
         setSubmitting(false);
+        return;
+      }
+
+      // CARD: leave for Paystack's hosted page. `submitting` deliberately stays
+      // true — the button must not become clickable again during the handover,
+      // and the cart stays as it is until the payment actually verifies.
+      if (data.authorizationUrl) {
+        window.location.assign(data.authorizationUrl);
         return;
       }
 
@@ -289,6 +325,43 @@ export function CheckoutForm({ defaultName, email }: Props) {
           </div>
         </div>
 
+        {cardEnabled ? (
+          <fieldset>
+            <legend className="label">Payment</legend>
+            <div className="grid gap-3 sm:grid-cols-2">
+              {PAYMENT_CHOICES.map((choice) => {
+                const selected = paymentMethod === choice.value;
+                return (
+                  <label
+                    key={choice.value}
+                    className={`flex cursor-pointer items-start gap-3 border px-4 py-3 transition-colors has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-ink ${
+                      selected
+                        ? "border-ink bg-paper-warm"
+                        : "border-ink-line bg-paper hover:border-ink"
+                    }`}
+                  >
+                    <input
+                      type="radio"
+                      name="paymentMethod"
+                      value={choice.value}
+                      checked={selected}
+                      onChange={() => setPaymentMethod(choice.value)}
+                      disabled={submitting}
+                      className="mt-0.5 accent-ink"
+                    />
+                    <span>
+                      <span className="block text-[11px] font-medium uppercase tracking-label text-ink">
+                        {choice.label}
+                      </span>
+                      <span className="mt-1 block text-xs text-ink-muted">{choice.hint}</span>
+                    </span>
+                  </label>
+                );
+              })}
+            </div>
+          </fieldset>
+        ) : null}
+
         {formError ? (
           <p role="alert" className="border border-red-600 px-4 py-3 text-sm text-red-700">
             {formError}
@@ -296,10 +369,18 @@ export function CheckoutForm({ defaultName, email }: Props) {
         ) : null}
 
         <button type="submit" disabled={submitting} className="btn-accent w-full sm:w-auto">
-          {submitting ? "Placing order…" : "Place order"}
+          {cardEnabled && paymentMethod === "paystack"
+            ? submitting
+              ? "Taking you to Paystack…"
+              : "Continue to payment"
+            : submitting
+              ? "Placing order…"
+              : "Place order"}
         </button>
         <p className="text-xs text-ink-muted">
-          Pay on delivery. No payment is taken on this site.
+          {cardEnabled && paymentMethod === "paystack"
+            ? "You'll pay on Paystack's secure page. Your cart stays put until the payment goes through."
+            : "Pay on delivery. No payment is taken on this site."}
         </p>
       </form>
 
