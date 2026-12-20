@@ -51,7 +51,28 @@ fix this file rather than working around it.
 - `create_order` recalculates the total server-side from database prices and
   snapshots `name` and `unit_price` into `order_items`.
 - Double-submit protection on "Place order".
-- Payment is on delivery. No payment processor is integrated.
+
+**Payment** (Paystack, server-side)
+- Two choices at checkout: pay on delivery, or pay now by card. Pay on delivery
+  is the default and is unchanged from how the store has always worked.
+- Card payment is off unless **both** `PAYSTACK_SECRET_KEY` and
+  `PAYMENTS_ENABLED=true` are set. Without them the checkout page shows no
+  payment choice at all, exactly as before.
+- The order is saved first, by `create_order`, so the total is still recomputed
+  from catalogue prices. Paystack is then initialized with the amount read back
+  from the saved order; the browser never sends a price.
+- The cart is not emptied and no email is sent until the payment is verified. An
+  abandoned or declined payment leaves the basket intact.
+- A payment is accepted only when Paystack reports `success`, the currency is
+  `NGN`, **and** the amount matches the saved order. A successful payment of the
+  wrong amount is marked `failed`, not fulfilled, and emails `ADMIN_EMAILS`.
+- Verification happens on the order success page and, if the customer never
+  returns to it, through the webhook at `/api/payments/paystack` — HMAC-SHA512
+  over the raw body against `x-paystack-signature`. Both routes call the same
+  `verifyAndFulfil`, which claims the order with a conditional update, so they
+  cannot both fulfil it.
+- The Expo app sends no payment method, so it places pay-on-delivery orders
+  only. Card payment is website-only.
 
 **Email** (Brevo, server-side)
 - The customer gets a confirmation with order ID, items, total and delivery
@@ -76,8 +97,10 @@ fix this file rather than working around it.
 
 ## 4. Not built, and not planned without a decision
 
-- **Payment processing.** Orders are pay-on-delivery. Adding Paystack or
-  Flutterwave is the largest open question and affects the order lifecycle.
+- **Refunds, partial payments and saved cards.** Refunds are done by hand in the
+  Paystack dashboard. There is no retry of a failed order email either: a
+  transient Brevo failure leaves `email_sent_at` null with no way back.
+- **Card payment in the mobile app.** Website only (see section 3).
 - **Order lifecycle beyond manual status.** Admins set status by hand (see
   section 3). There are no automatic transitions, no customer-initiated
   cancellation, no status-change emails and no shipping or tracking details.

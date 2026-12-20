@@ -1,3 +1,4 @@
+import { createHmac, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 
 /**
@@ -63,6 +64,35 @@ export function toKobo(naira: number): number {
  */
 export function buildReference(orderId: string): string {
   return `vg-${orderId.slice(0, 8)}-${Date.now().toString(36)}`;
+}
+
+/**
+ * Whether a webhook body really came from Paystack.
+ *
+ * The signature is an HMAC-SHA512 of the RAW request bytes, keyed with the
+ * secret key, hex encoded. It must be computed over the unparsed body —
+ * re-serializing the parsed JSON produces a different hash and would reject
+ * every genuine delivery.
+ *
+ * Note: Paystack has a newer `Paystack-Signature` header carrying a timestamp
+ * and a `whk_` key id, with `x-paystack-signature` marked deprecated but still
+ * what most integrations receive. This verifies the latter. If deliveries ever
+ * start arriving with only the new header, this will reject them — loudly, in
+ * the route's log — rather than quietly trusting anything, and the new scheme
+ * needs a signing secret generated in the Paystack dashboard.
+ */
+export function verifyWebhookSignature(rawBody: string, signature: string | null): boolean {
+  if (!signature) return false;
+
+  const expected = createHmac("sha512", secretKey()).update(rawBody, "utf8").digest("hex");
+
+  // timingSafeEqual throws on a length mismatch, so check that first. The
+  // length itself is not a secret.
+  const a = Buffer.from(expected, "utf8");
+  const b = Buffer.from(signature, "utf8");
+  if (a.length !== b.length) return false;
+
+  return timingSafeEqual(a, b);
 }
 
 /** Posts to Paystack and returns the parsed body, throwing on any failure. */
