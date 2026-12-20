@@ -1,9 +1,12 @@
 # Payment integration plan
 
-**Status:** the schema (step 0) is written into
-[`supabase/schema.sql`](../supabase/schema.sql) but **has not been run against
-the live database yet**. Steps 1–4 are not built.
-**Redrafted:** 2026-12-08
+**Status:** steps 0–4 are built and merged, and the schema has been applied to
+the live database. Card payment is **deployed but switched off** — it needs both
+`PAYSTACK_SECRET_KEY` and `PAYMENTS_ENABLED=true`, and neither is set in
+Netlify. A webhook was added after the fact (see the end of this document).
+Tested against Paystack test keys only; the order emails are still unverified
+end to end, because Brevo was rejecting the test machine's IP.
+**Redrafted:** 2026-12-08, status updated 2026-12-20
 **Shape:** four steps — generate a payment link, redirect, verify, provide value.
 
 An earlier draft of this plan was ten phases with a webhook, a `payments`
@@ -20,7 +23,8 @@ rather than deleted.
   today, and removing it is a business decision, not a code one.
 - **Redirect, not the inline popup.** The browser never handles a key or an
   amount.
-- **No webhook for now.** See "What this leaves out".
+- **A webhook, after initially deciding against one.** See the end of this
+  document for why that call was reversed.
 
 ---
 
@@ -232,6 +236,12 @@ Dropped deliberately, and cheap to add later:
   `payment_reference`. The Paystack dashboard still has every attempt.
 - **A `payment_events` webhook log.** No local audit trail for disputes.
 - **Refunds, partial payments, saved cards, bank transfer and USSD channels.**
+- **Any retry of a failed order email.** Email failures deliberately cannot fail
+  an order, but there is no way back either: `verifyAndFulfil` returns early once
+  an order is `paid`, so a transient Brevo outage leaves `email_sent_at` null
+  permanently. This has already happened once in testing.
+- **Card payment in the Expo app.** The app sends no payment method, so it keeps
+  placing pay-on-delivery orders.
 - **Automatic movement of `orders.status`.** The lifecycle itself now exists —
   `pending`, `confirmed`, `delivered`, `cancelled`, moved by hand from
   `PATCH /api/admin/orders`. Payment does not drive it: a verified payment sets
@@ -239,27 +249,38 @@ Dropped deliberately, and cheap to add later:
   stays a manual admin decision. A `delivered` order can be `unpaid` — that is a
   cash sale, and the two columns are separate so it is representable.
 
-### The one real cost
+### The webhook — added after the fact
 
-Without a webhook, **payment confirmation depends on the customer getting back
-to the success page.** If they pay and then close the tab or lose signal, the
-order sits at `pending` until someone opens that order page — the money is in
-Paystack, but the store does not know and no email goes out.
+The original version of this plan left the webhook out, and that turned out to
+be the wrong call quickly: without it, payment confirmation depended entirely on
+the customer getting back to the success page. Pay and close the tab, and the
+order sat at `pending` with the money at Paystack and the store none the wiser.
+That is not an edge case on a mobile network.
 
-Three things keep that from being severe:
+`src/app/api/payments/paystack/route.ts` closes it. It authenticates the request
+and does nothing else itself:
 
-1. `verifyAndFulfil` is idempotent and safe to call on any page load, so the
-   next visit to that order resolves it.
-2. The same call can be added to the `/orders` list for any `pending` card
-   order, so simply opening My Orders fixes it.
-3. The Paystack dashboard shows every successful payment, so the store can spot
-   a stranded order manually.
+- HMAC-SHA512 over the **raw request bytes** against `x-paystack-signature`,
+  compared with `timingSafeEqual`. Hashing a re-serialized body would reject
+  every genuine delivery.
+- It then calls the same `verifyAndFulfil` the success page uses, which re-asks
+  Paystack rather than believing the payload, checks the amount against the
+  saved order, and claims the order with a conditional update — so a webhook and
+  a page load racing each other cannot both fulfil.
+- Status codes are the part that is easy to get backwards: **200** for a handled
+  event, an unknown reference, or an event we ignore, because a non-2xx tells
+  Paystack to retry and retrying those earns an infinite loop; **500** only when
+  the failure is genuinely transient, so the retry is useful. Getting this
+  inverted silently loses paid orders.
+- Not gated on `PAYMENTS_ENABLED`. If a payment is in flight when the flag goes
+  off it must still be honoured — the customer has been charged either way.
 
-The real fix is a webhook: one route that verifies an HMAC signature and calls
-the same `verifyAndFulfil`. It is roughly 40 lines and needs no change to
-anything above, which is precisely why it is safe to leave for later. Add it when
-card volume is high enough that a stranded order is likely rather than
-hypothetical.
+**Still owed:** Paystack has a newer `Paystack-Signature` header carrying a
+timestamp and a `whk_` key id, with `x-paystack-signature` marked deprecated.
+This route verifies the latter. If deliveries ever arrive carrying only the new
+header it will reject them and say so in the log, rather than trusting anything
+unverified — but it will need updating, and the new scheme needs a signing
+secret generated in the dashboard.
 
 ## Sources
 
